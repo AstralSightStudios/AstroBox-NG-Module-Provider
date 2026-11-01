@@ -1191,7 +1191,7 @@ impl OfficialV2Provider {
         self.manifest_flights
             .run(format!("{}:{base}", cdn.id()), async {
                 let url_v2 = format!("{base}/manifest_v2.json");
-                let mut manifest = match self
+                let manifest = match self
                     .fetch_metadata(&url_v2, cdn, network::parse_manifest)
                     .await
                 {
@@ -1205,7 +1205,6 @@ impl OfficialV2Provider {
                         .context("failed to fetch legacy manifest"),
                     Err(error) => Err(error),
                 }?;
-                res_pack::add_manager_requirement(&mut manifest)?;
                 Ok(manifest)
             })
             .await
