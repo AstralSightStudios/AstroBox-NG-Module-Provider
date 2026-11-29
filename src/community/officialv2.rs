@@ -1604,8 +1604,17 @@ impl CommunityProvider for OfficialV2Provider {
             });
         }
 
+        let keyword_trimmed = search.filter.as_deref().map(str::trim).unwrap_or("");
+        filtered_index.retain(|item| {
+            should_include_for_unlisted_visibility(
+                &item.tags,
+                (!keyword_trimmed.is_empty()).then_some(keyword_trimmed),
+            )
+        });
+
         if let Some(keyword) = &search.filter {
             if !keyword.is_empty() {
+                let exact_system_tag = is_exact_system_tag_query(keyword);
                 let keyword_lower = keyword.to_ascii_lowercase();
                 // memchr: 预编译 needle，循环内零分配子串搜索
                 let keyword_finder = Finder::new(keyword_lower.as_bytes());
@@ -1616,6 +1625,7 @@ impl CommunityProvider for OfficialV2Provider {
                     .build();
 
                 filtered_index.retain(|item| {
+                    let searchable_tag = |tag: &String| exact_system_tag || !is_system_visibility_tag(tag);
                     // id 前缀匹配（忽略大小写）：如输入 com.searchstars 可搜到 com.searchstars.hyperbilibili
                     if item
                         .id
@@ -1630,6 +1640,7 @@ impl CommunityProvider for OfficialV2Provider {
                         || item
                             .tags
                             .iter()
+                            .filter(|t| searchable_tag(t))
                             .any(|t| keyword_finder.find(t.as_bytes()).is_some())
                     {
                         return true;
@@ -1641,18 +1652,26 @@ impl CommunityProvider for OfficialV2Provider {
                         || keyword_finder
                             .find(item.repo_owner.to_ascii_lowercase().as_bytes())
                             .is_some()
-                        || item.tags.iter().any(|t| {
-                            keyword_finder
-                                .find(t.to_ascii_lowercase().as_bytes())
-                                .is_some()
-                        })
+                        || item
+                            .tags
+                            .iter()
+                            .filter(|t| searchable_tag(t))
+                            .any(|t| {
+                                keyword_finder
+                                    .find(t.to_ascii_lowercase().as_bytes())
+                                    .is_some()
+                            })
                     {
                         return true;
                     }
                     // 拼音匹配路径：中文名称/标签/作者支持简拼与全拼搜索
                     pinyin_matcher.is_match(&item.name)
                         || pinyin_matcher.is_match(&item.repo_owner)
-                        || item.tags.iter().any(|t| pinyin_matcher.is_match(t))
+                        || item
+                            .tags
+                            .iter()
+                            .filter(|t| searchable_tag(t))
+                            .any(|t| pinyin_matcher.is_match(t))
                 });
             }
         }
@@ -1944,6 +1963,37 @@ fn strip_zero_width(input: &str) -> String {
         .chars()
         .filter(|c| !matches!(*c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}' | '\u{feff}'))
         .collect()
+}
+
+const SYSTEM_NSFW_TAG: &str = "<__NSFW__>";
+const UNLISTED_SEARCHABLE_TAG: &str = "<__UNLISTED_SEARCHABLE__>";
+const UNLISTED_HIDDEN_TAG: &str = "<__UNLISTED_HIDDEN__>";
+
+fn is_system_visibility_tag(tag: &str) -> bool {
+    let trimmed = tag.trim();
+    trimmed.eq_ignore_ascii_case(SYSTEM_NSFW_TAG)
+        || trimmed.eq_ignore_ascii_case(UNLISTED_SEARCHABLE_TAG)
+        || trimmed.eq_ignore_ascii_case(UNLISTED_HIDDEN_TAG)
+}
+
+fn is_exact_system_tag_query(keyword: &str) -> bool {
+    is_system_visibility_tag(keyword)
+}
+
+fn has_index_tag(tags: &[String], target: &str) -> bool {
+    tags.iter().any(|t| t.trim().eq_ignore_ascii_case(target))
+}
+
+fn should_include_for_unlisted_visibility(tags: &[String], keyword: Option<&str>) -> bool {
+    let trimmed = keyword.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return !has_index_tag(tags, UNLISTED_SEARCHABLE_TAG)
+            && !has_index_tag(tags, UNLISTED_HIDDEN_TAG);
+    }
+    if is_exact_system_tag_query(trimmed) {
+        return true;
+    }
+    !has_index_tag(tags, UNLISTED_HIDDEN_TAG)
 }
 
 fn sanitize_local_filename(input: &str) -> String {
@@ -2260,5 +2310,31 @@ mod tests {
         assert!(!matches("abc", "abcd"));
         // 中文字节安全：不会因切片落在字符中间而 panic
         assert!(!matches("abc", "木鱼"));
+    }
+
+    #[test]
+    fn unlisted_visibility_rules_match_browse_search_and_system_queries() {
+        let public_tags = vec!["工具".to_string()];
+        let searchable_tags = vec!["工具".to_string(), UNLISTED_SEARCHABLE_TAG.to_string()];
+        let hidden_tags = vec!["工具".to_string(), UNLISTED_HIDDEN_TAG.to_string()];
+
+        // 浏览（无关键词）：过滤 searchable 和 hidden
+        assert!(should_include_for_unlisted_visibility(&public_tags, None));
+        assert!(!should_include_for_unlisted_visibility(&searchable_tags, None));
+        assert!(!should_include_for_unlisted_visibility(&hidden_tags, None));
+        assert!(!should_include_for_unlisted_visibility(&searchable_tags, Some("   ")));
+
+        // 普通关键词搜索：放行 searchable，继续过滤 hidden
+        assert!(should_include_for_unlisted_visibility(&public_tags, Some("工具")));
+        assert!(should_include_for_unlisted_visibility(&searchable_tags, Some("工具")));
+        assert!(!should_include_for_unlisted_visibility(&hidden_tags, Some("工具")));
+
+        // 精确系统标签查询：供前端热更新构建本地索引
+        assert!(should_include_for_unlisted_visibility(&searchable_tags, Some(UNLISTED_SEARCHABLE_TAG)));
+        assert!(should_include_for_unlisted_visibility(&hidden_tags, Some(UNLISTED_HIDDEN_TAG)));
+        assert!(is_system_visibility_tag(SYSTEM_NSFW_TAG));
+        assert!(is_system_visibility_tag(UNLISTED_SEARCHABLE_TAG));
+        assert!(is_system_visibility_tag(UNLISTED_HIDDEN_TAG));
+        assert!(!is_system_visibility_tag("工具"));
     }
 }
