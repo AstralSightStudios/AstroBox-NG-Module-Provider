@@ -49,6 +49,9 @@ const QUICK_APP: &str = "quick_app"; // 快应用
 const WATCHFACE: &str = "watchface"; // 表盘
 const CANOPUS: &str = "canopus"; // 模块
 const RES_PACK: &str = "res_pack"; // 资源包
+// 展示覆盖层（index_v2_ext.pb）所在的分支和刷新时的预算。
+const LOCALIZATION_REPO_REF: &str = "refs/heads/index-v2-ext";
+const LOCALIZATION_BUDGET: Duration = Duration::from_secs(10);
 const ACCOUNT_SOURCE_STORAGE_KEY: &str = "network_account_source_cfg";
 const ASTROBOX_ACCOUNT_PROVIDER: &str = "astrobox";
 
@@ -393,6 +396,9 @@ fn collect_explore_v2p1_assets(value: &serde_json::Value, path: &mut Vec<PathSeg
 struct Catalog {
     index: Arc<Vec<IndexV2>>,
     device_map: Arc<DeviceMapV2>,
+    // 来自 index_v2_ext.pb 的展示覆盖层。和 CSV 在同一次刷新里取回、同一次发布，
+    // 查询时只读它，绝不在查询路径上联网。
+    localization: Arc<localization::Index>,
 }
 
 struct ExploreState {
@@ -406,6 +412,7 @@ fn publish_refresh(
     index: anyhow::Result<Vec<IndexV2>>,
     devices: anyhow::Result<DeviceMapV2>,
     explore: anyhow::Result<serde_json::Value>,
+    localization: Option<localization::Index>,
 ) -> anyhow::Result<()> {
     match explore {
         Ok(value) => explore_state.store(Arc::new(ExploreState {
@@ -423,9 +430,16 @@ fn publish_refresh(
             log::warn!("[OfficialV2] explore refresh failed, keeping loaded payload: {error:#}")
         }
     }
+    // 覆盖层是可选的：这次没取到就沿用上一份。每次使用时仍会核对资源 ID、仓库和提交，
+    // 所以旧覆盖层最多是少显示，不会把别的版本的素材套到新版本上。
+    let localization = match localization {
+        Some(fresh) => Arc::new(fresh),
+        None => Arc::clone(&catalog.load().localization),
+    };
     let next = Catalog {
         index: Arc::new(index?),
         device_map: Arc::new(devices?),
+        localization,
     };
     catalog.store(Arc::new(next));
     Ok(())
@@ -446,7 +460,6 @@ pub struct OfficialV2Provider {
     // Optional metadata has separate route health: a missing rollout artifact
     // must not penalize any of the CSV/manifest routes.
     localization_network: network::Network,
-    localization_cache: AsyncMutex<Option<(GitHubCdn, Instant, Arc<localization::Index>)>>,
     state: ArcSwap<ProviderState>,
     // 图片 base64 内联缓存：cosKey -> data URI（commit 寻址、不可变）
     image_b64_cache: Mutex<HashMap<String, Arc<str>>>,
@@ -464,6 +477,7 @@ impl OfficialV2Provider {
             catalog: ArcSwap::from_pointee(Catalog {
                 index: Arc::new(Vec::new()),
                 device_map: Arc::new(DeviceMapV2::default()),
+                localization: Arc::new(localization::Index::default()),
             }),
             explore: ArcSwap::from_pointee(ExploreState {
                 value: Arc::new(serde_json::Value::Null),
@@ -474,7 +488,6 @@ impl OfficialV2Provider {
             manifest_flights: Flights::default(),
             network: network::Network::default(),
             localization_network: network::Network::default(),
-            localization_cache: AsyncMutex::new(None),
             state: ArcSwap::new(Arc::new(ProviderState::Updating)),
             image_b64_cache: Mutex::new(HashMap::new()),
             raw_rate_limited: AtomicBool::new(false),
@@ -1462,38 +1475,39 @@ impl OfficialV2Provider {
         Ok(PathBuf::from(result.path))
     }
 
-    async fn localizations(&self, locales: &[String]) -> Option<Arc<localization::Index>> {
-        if locales.is_empty() {
-            return None;
-        }
-        let cdn = *self.cdn.load_full();
-        let mut cache = self.localization_cache.lock().await;
-        if let Some((cached_cdn, expires, index)) = cache.as_ref() {
-            if *cached_cdn == cdn && *expires > Instant::now() {
-                return Some(Arc::clone(index));
-            }
-        }
+    /// 查询路径只读当前目录快照里的覆盖层，不联网。
+    fn localizations(&self, locales: &[String]) -> Option<Arc<localization::Index>> {
+        (!locales.is_empty()).then(|| Arc::clone(&self.catalog.load().localization))
+    }
+
+    /// 刷新时和 CSV 并发取回扩展索引。它是可选的，失败或超时只记日志、返回 `None`，
+    /// 不让刷新失败。预算要贴合真实网络：从大陆经各线路取这份 180KB 的文件要 1.5–2.5 秒。
+    async fn fetch_localization(&self, cdn: GitHubCdn) -> Option<localization::Index> {
         let base = self.build_repo_raw_url(
             COMMUNITY_REPO_OWNER,
             COMMUNITY_REPO_NAME,
-            "refs/heads/index-v2-ext",
+            LOCALIZATION_REPO_REF,
         );
         let url = format!("{base}/index_v2_ext.pb");
-        let attempt = hostio::rt::timeout(
-            Duration::from_millis(1400),
+        let fetched = hostio::rt::timeout(
+            LOCALIZATION_BUDGET,
             self.fetch_metadata_on(&self.localization_network, &url, cdn, localization::parse),
-        ).await;
-        let (index, ttl) = match attempt {
-            Ok(Ok(index)) => (Arc::new(index), Duration::from_secs(120)),
-            // A failed optional refresh keeps the in-memory overlay. Every use
-            // still checks repo and revision against this client's current CSV.
-            _ => (
-                cache.as_ref().map(|(_, _, index)| Arc::clone(index)).unwrap_or_default(),
-                Duration::from_secs(25),
-            ),
-        };
-        *cache = Some((cdn, Instant::now() + ttl, Arc::clone(&index)));
-        Some(index)
+        )
+        .await;
+        match fetched {
+            Ok(Ok(index)) => Some(index),
+            Ok(Err(error)) => {
+                log::warn!("[OfficialV2] localization index unavailable, showing default metadata: {error:#}");
+                None
+            }
+            Err(_) => {
+                log::warn!(
+                    "[OfficialV2] localization index timed out after {}s, showing default metadata",
+                    LOCALIZATION_BUDGET.as_secs()
+                );
+                None
+            }
+        }
     }
 
     async fn refresh_inner(&self, cfg: &str) -> anyhow::Result<()> {
@@ -1530,10 +1544,11 @@ impl OfficialV2Provider {
         let index_url = format!("{base}/index_v2.csv");
         let devices_url = format!("{base}/devices_v2.json");
         let explore_url = format!("{base}/explore_v2p1.jsonc");
-        let (index, devices, explore) = futures::join!(
+        let (index, devices, explore, localization) = futures::join!(
             self.fetch_metadata(&index_url, cdn, network::parse_index),
             self.fetch_metadata(&devices_url, cdn, network::parse_devices),
             self.fetch_metadata(&explore_url, cdn, network::parse_explore),
+            self.fetch_localization(cdn),
         );
         let explore = match explore {
             Ok(mut value) => self
@@ -1542,7 +1557,7 @@ impl OfficialV2Provider {
                 .map(|()| value),
             Err(error) => Err(error),
         };
-        publish_refresh(&self.catalog, &self.explore, index, devices, explore)
+        publish_refresh(&self.catalog, &self.explore, index, devices, explore, localization)
     }
 }
 
@@ -1610,7 +1625,7 @@ impl CommunityProvider for OfficialV2Provider {
         locale: Option<&str>,
     ) -> anyhow::Result<Vec<ManifestItemV2>> {
         let locales = locale.map(localization::locale_chain).unwrap_or_default();
-        let translations = self.localizations(&locales).await;
+        let translations = self.localizations(&locales);
         let display = |item: &IndexV2| translations.as_ref().map(|index| index.display(item, &locales)).unwrap_or_default();
         let localized_name_order = |item: &IndexV2| display(item).name.unwrap_or(&item.name).to_owned();
         let catalog = self.catalog.load_full();
@@ -1858,11 +1873,10 @@ impl CommunityProvider for OfficialV2Provider {
 
         if let Some(item) = target_item {
             let locales = locale.map(localization::locale_chain).unwrap_or_default();
-            let (manifest, translations) = futures::join!(
-                self.get_manifest(&item.repo_owner, &item.repo_name, &item.repo_commit_hash),
-                self.localizations(&locales),
-            );
-            let mut manifest = manifest?;
+            let translations = self.localizations(&locales);
+            let mut manifest = self
+                .get_manifest(&item.repo_owner, &item.repo_name, &item.repo_commit_hash)
+                .await?;
             let display = translations.as_ref().map(|index| index.display(item, &locales)).unwrap_or_default();
             if let Some(name) = display.name {
                 manifest.item.name = name.to_owned();
@@ -2086,6 +2100,7 @@ mod tests {
         let catalog = ArcSwap::from_pointee(Catalog {
             index: Arc::new(Vec::new()),
             device_map: Arc::new(DeviceMapV2::default()),
+            localization: Arc::new(localization::Index::default()),
         });
         let old = catalog.load_full();
         let explore = ArcSwap::from_pointee(ExploreState {
@@ -2098,7 +2113,8 @@ mod tests {
                 &explore,
                 Ok(Vec::new()),
                 Err(anyhow!("offline")),
-                Ok(serde_json::json!({"sections":[]}))
+                Ok(serde_json::json!({"sections":[]})),
+                None
             )
             .is_err()
         );
@@ -2110,6 +2126,7 @@ mod tests {
         let catalog = ArcSwap::from_pointee(Catalog {
             index: Arc::new(Vec::new()),
             device_map: Arc::new(DeviceMapV2::default()),
+            localization: Arc::new(localization::Index::default()),
         });
         let old = catalog.load_full();
         let explore = ArcSwap::from_pointee(ExploreState {
@@ -2122,6 +2139,7 @@ mod tests {
             Ok(Vec::new()),
             Ok(DeviceMapV2::default()),
             Err(anyhow!("explore unavailable")),
+            None,
         )
         .unwrap();
         assert!(!Arc::ptr_eq(&old, &catalog.load_full()));
@@ -2133,6 +2151,7 @@ mod tests {
         let catalog = ArcSwap::from_pointee(Catalog {
             index: Arc::new(Vec::new()),
             device_map: Arc::new(DeviceMapV2::default()),
+            localization: Arc::new(localization::Index::default()),
         });
         let explore = ArcSwap::from_pointee(ExploreState {
             value: Arc::new(serde_json::json!({"sections":[]})),
@@ -2144,10 +2163,40 @@ mod tests {
             Ok(Vec::new()),
             Ok(DeviceMapV2::default()),
             Err(anyhow!("explore unavailable")),
+            None,
         )
         .unwrap();
         assert!(explore.load().error.is_none());
         assert!(!explore.load().value.is_null());
+    }
+
+    #[test]
+    fn a_failed_overlay_fetch_keeps_the_previous_overlay_and_a_fresh_one_replaces_it() {
+        let catalog = ArcSwap::from_pointee(Catalog {
+            index: Arc::new(Vec::new()),
+            device_map: Arc::new(DeviceMapV2::default()),
+            localization: Arc::new(localization::Index::default()),
+        });
+        let explore = ArcSwap::from_pointee(ExploreState {
+            value: Arc::new(serde_json::Value::Null),
+            error: None,
+        });
+        let publish = |overlay| {
+            publish_refresh(
+                &catalog,
+                &explore,
+                Ok(Vec::new()),
+                Ok(DeviceMapV2::default()),
+                Ok(serde_json::json!({"sections":[]})),
+                overlay,
+            )
+            .unwrap()
+        };
+        let first = Arc::clone(&catalog.load().localization);
+        publish(None);
+        assert!(Arc::ptr_eq(&first, &catalog.load().localization), "a failed fetch must keep the overlay");
+        publish(Some(localization::Index::default()));
+        assert!(!Arc::ptr_eq(&first, &catalog.load().localization), "a fresh fetch must replace it");
     }
 
     #[test]
