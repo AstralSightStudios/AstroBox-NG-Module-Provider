@@ -140,10 +140,20 @@ impl OfficialV2Provider {
         cdn: GitHubCdn,
         parse: impl Fn(&[u8]) -> anyhow::Result<T> + Sync,
     ) -> anyhow::Result<T> {
-        let mut routes = self.network.routes(raw_url, cdn).into_iter();
+        self.fetch_metadata_on(&self.network, raw_url, cdn, parse).await
+    }
+
+    pub(super) async fn fetch_metadata_on<T: Send>(
+        &self,
+        network: &Network,
+        raw_url: &str,
+        cdn: GitHubCdn,
+        parse: impl Fn(&[u8]) -> anyhow::Result<T> + Sync,
+    ) -> anyhow::Result<T> {
+        let mut routes = network.routes(raw_url, cdn).into_iter();
         let mut requests = FuturesUnordered::new();
         if let Some((cdn, url)) = routes.next() {
-            requests.push(self.metadata_attempt(cdn, url, &parse));
+            requests.push(self.metadata_attempt(network, cdn, url, &parse));
         }
         // 有在途请求时：首个请求 HEDGE_DELAY 内没结果就并发下一条线路；总时限 OPERATION_TIMEOUT。
         let started = Instant::now();
@@ -169,7 +179,7 @@ impl OfficialV2Provider {
                     if !hedged {
                         hedged = true;
                         if let Some((cdn, url)) = routes.next() {
-                            requests.push(self.metadata_attempt(cdn, url, &parse));
+                            requests.push(self.metadata_attempt(network, cdn, url, &parse));
                         }
                     }
                 }
@@ -184,7 +194,7 @@ impl OfficialV2Provider {
                             }
                             failures.push(format!("{}: {error:#}", route.id()));
                             if let Some((cdn, url)) = routes.next() {
-                                requests.push(self.metadata_attempt(cdn, url, &parse));
+                                requests.push(self.metadata_attempt(network, cdn, url, &parse));
                             }
                         }
                     }
@@ -201,6 +211,7 @@ impl OfficialV2Provider {
 
     async fn metadata_attempt<T: Send>(
         &self,
+        network: &Network,
         cdn: GitHubCdn,
         url: String,
         parse: &(impl Fn(&[u8]) -> anyhow::Result<T> + Sync),
@@ -237,7 +248,7 @@ impl OfficialV2Provider {
         })
         .await
         .unwrap_or_else(|_| Err(anyhow!("metadata request timed out")));
-        self.network.record(cdn, started.elapsed(), result.is_ok());
+        network.record(cdn, started.elapsed(), result.is_ok());
         (cdn, result)
     }
 }

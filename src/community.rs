@@ -52,11 +52,27 @@ pub trait CommunityProvider: Send + Sync {
         limit: u32,
         search: models::common::SearchConfig,
     ) -> anyhow::Result<Vec<models::common::ManifestItemV2>>;
+    async fn get_page_localized(
+        &self,
+        page: u32,
+        limit: u32,
+        search: models::common::SearchConfig,
+        _locale: Option<&str>,
+    ) -> anyhow::Result<Vec<models::common::ManifestItemV2>> {
+        self.get_page(page, limit, search).await
+    }
     async fn get_categories(&self) -> anyhow::Result<Vec<String>>;
     async fn get_item_manifest(
         &self,
         item_id: String,
     ) -> anyhow::Result<models::common::ManifestV2>;
+    async fn get_item_manifest_localized(
+        &self,
+        item_id: String,
+        _locale: Option<&str>,
+    ) -> anyhow::Result<models::common::ManifestV2> {
+        self.get_item_manifest(item_id).await
+    }
     async fn download(
         &self,
         item_id: String,

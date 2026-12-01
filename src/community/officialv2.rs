@@ -1,4 +1,5 @@
 mod flight;
+mod localization;
 mod network;
 mod res_pack;
 
@@ -442,6 +443,10 @@ pub struct OfficialV2Provider {
     refresh_lock: AsyncMutex<()>,
     manifest_flights: Flights<ManifestV2>,
     network: network::Network,
+    // Optional metadata has separate route health: a missing rollout artifact
+    // must not penalize any of the CSV/manifest routes.
+    localization_network: network::Network,
+    localization_cache: AsyncMutex<Option<(GitHubCdn, Instant, Arc<localization::Index>)>>,
     state: ArcSwap<ProviderState>,
     // 图片 base64 内联缓存：cosKey -> data URI（commit 寻址、不可变）
     image_b64_cache: Mutex<HashMap<String, Arc<str>>>,
@@ -468,6 +473,8 @@ impl OfficialV2Provider {
             refresh_lock: AsyncMutex::new(()),
             manifest_flights: Flights::default(),
             network: network::Network::default(),
+            localization_network: network::Network::default(),
+            localization_cache: AsyncMutex::new(None),
             state: ArcSwap::new(Arc::new(ProviderState::Updating)),
             image_b64_cache: Mutex::new(HashMap::new()),
             raw_rate_limited: AtomicBool::new(false),
@@ -1455,6 +1462,40 @@ impl OfficialV2Provider {
         Ok(PathBuf::from(result.path))
     }
 
+    async fn localizations(&self, locales: &[String]) -> Option<Arc<localization::Index>> {
+        if locales.is_empty() {
+            return None;
+        }
+        let cdn = *self.cdn.load_full();
+        let mut cache = self.localization_cache.lock().await;
+        if let Some((cached_cdn, expires, index)) = cache.as_ref() {
+            if *cached_cdn == cdn && *expires > Instant::now() {
+                return Some(Arc::clone(index));
+            }
+        }
+        let base = self.build_repo_raw_url(
+            COMMUNITY_REPO_OWNER,
+            COMMUNITY_REPO_NAME,
+            "refs/heads/index-v2-ext",
+        );
+        let url = format!("{base}/index_v2_ext.pb");
+        let attempt = hostio::rt::timeout(
+            Duration::from_millis(1400),
+            self.fetch_metadata_on(&self.localization_network, &url, cdn, localization::parse),
+        ).await;
+        let (index, ttl) = match attempt {
+            Ok(Ok(index)) => (Arc::new(index), Duration::from_secs(120)),
+            // A failed optional refresh keeps the in-memory overlay. Every use
+            // still checks repo and revision against this client's current CSV.
+            _ => (
+                cache.as_ref().map(|(_, _, index)| Arc::clone(index)).unwrap_or_default(),
+                Duration::from_secs(25),
+            ),
+        };
+        *cache = Some((cdn, Instant::now() + ttl, Arc::clone(&index)));
+        Some(index)
+    }
+
     async fn refresh_inner(&self, cfg: &str) -> anyhow::Result<()> {
         // 更新cdn
         let cfg: HashMap<String, _> = serde_json::from_str(cfg).unwrap_or(HashMap::new());
@@ -1558,6 +1599,20 @@ impl CommunityProvider for OfficialV2Provider {
         limit: u32,
         search: SearchConfig,
     ) -> anyhow::Result<Vec<ManifestItemV2>> {
+        self.get_page_localized(page, limit, search, None).await
+    }
+
+    async fn get_page_localized(
+        &self,
+        page: u32,
+        limit: u32,
+        search: SearchConfig,
+        locale: Option<&str>,
+    ) -> anyhow::Result<Vec<ManifestItemV2>> {
+        let locales = locale.map(localization::locale_chain).unwrap_or_default();
+        let translations = self.localizations(&locales).await;
+        let display = |item: &IndexV2| translations.as_ref().map(|index| index.display(item, &locales)).unwrap_or_default();
+        let localized_name_order = |item: &IndexV2| display(item).name.unwrap_or(&item.name).to_owned();
         let catalog = self.catalog.load_full();
         let index = catalog.index.clone();
         let mut filtered_index = (*index).clone();
@@ -1618,6 +1673,7 @@ impl CommunityProvider for OfficialV2Provider {
                 let keyword_lower = keyword.to_ascii_lowercase();
                 // memchr: 预编译 needle，循环内零分配子串搜索
                 let keyword_finder = Finder::new(keyword_lower.as_bytes());
+                let localized_keyword = keyword.to_lowercase();
                 // ib-pinyin: 预编译拼音匹配器（简拼 + 全拼），支持中文名称/标签
                 // 注意：query 必须小写化——大写字母只匹配字母、不匹配拼音（如 Muyu 匹配不上 木鱼）
                 let pinyin_matcher = PinyinMatcher::builder(keyword_lower.as_str())
@@ -1664,6 +1720,11 @@ impl CommunityProvider for OfficialV2Provider {
                     {
                         return true;
                     }
+                    if !exact_system_tag && display(item).name.is_some_and(|name| {
+                        name.to_lowercase().contains(&localized_keyword) || pinyin_matcher.is_match(name)
+                    }) {
+                        return true;
+                    }
                     // 拼音匹配路径：中文名称/标签/作者支持简拼与全拼搜索
                     pinyin_matcher.is_match(&item.name)
                         || pinyin_matcher.is_match(&item.repo_owner)
@@ -1681,7 +1742,11 @@ impl CommunityProvider for OfficialV2Provider {
         match &search.sort {
             SortRuleV2::Random => filtered_index.shuffle(&mut rand::rng()),
             SortRuleV2::Name => {
-                filtered_index.sort_by(|a, b| a.name.cmp(&b.name));
+                if translations.is_some() {
+                    filtered_index.sort_by_cached_key(localized_name_order);
+                } else {
+                    filtered_index.sort_by(|a, b| a.name.cmp(&b.name));
+                }
             }
             SortRuleV2::Time => {
                 filtered_index.reverse();
@@ -1697,29 +1762,19 @@ impl CommunityProvider for OfficialV2Provider {
         let end = std::cmp::min(start + limit as usize, filtered_index.len());
         let target_page = &filtered_index[start..end];
 
-        let mut ret = Vec::new();
-        for item in target_page.iter() {
+        let mut ret = Vec::with_capacity(target_page.len());
+        for item in target_page {
+            let display = display(item);
+            let base = self.build_repo_asset_url_by_index_item(item);
+            let cover = format!("{base}/{}", display.cover.unwrap_or(&item.cover));
             ret.push(ManifestItemV2 {
                 id: item.id.clone(),
-                name: item.name.clone(),
-                preview: vec![format!(
-                    "{}/{}",
-                    self.build_repo_asset_url_by_index_item(&item),
-                    item.cover.clone()
-                )],
-                icon: format!(
-                    "{}/{}",
-                    self.build_repo_asset_url_by_index_item(&item),
-                    item.icon.clone()
-                ),
-                cover: format!(
-                    "{}/{}",
-                    self.build_repo_asset_url_by_index_item(&item),
-                    item.cover.clone()
-                ),
+                name: display.name.unwrap_or(&item.name).to_owned(),
+                preview: vec![cover.clone()],
+                icon: format!("{base}/{}", display.icon.unwrap_or(&item.icon)),
+                cover,
                 paid_type: Some(item.paid_type.clone()),
                 restype: item.restype.clone(),
-
                 ..Default::default()
             });
         }
@@ -1727,8 +1782,9 @@ impl CommunityProvider for OfficialV2Provider {
         // 官方镜像源：把本页 icon/cover 经境内 CDN 内联为 base64，避免 webview 直连 GitHub
         if self.cdn.load_full().uses_astrobox_source_cdn() {
             let mut refs = Vec::new();
-            for item in target_page.iter() {
-                for rel in [item.icon.as_str(), item.cover.as_str()] {
+            for item in target_page {
+                let display = display(item);
+                for rel in [display.icon.unwrap_or(&item.icon), display.cover.unwrap_or(&item.cover)] {
                     if let Some(rel) = Self::relative_image_path(rel) {
                         refs.push(ImageRef {
                             id: item.id.clone(),
@@ -1743,6 +1799,7 @@ impl CommunityProvider for OfficialV2Provider {
             let inlined = self.inline_images(refs).await;
             if !inlined.is_empty() {
                 for (ret_item, idx) in ret.iter_mut().zip(target_page.iter()) {
+                    let display = display(idx);
                     let key = |rel: &str| {
                         Self::image_cos_key(
                             &idx.repo_owner,
@@ -1751,10 +1808,10 @@ impl CommunityProvider for OfficialV2Provider {
                             rel.trim_start_matches('/'),
                         )
                     };
-                    if let Some(data) = inlined.get(&key(&idx.icon)) {
+                    if let Some(data) = inlined.get(&key(display.icon.unwrap_or(&idx.icon))) {
                         ret_item.icon = data.clone();
                     }
-                    if let Some(data) = inlined.get(&key(&idx.cover)) {
+                    if let Some(data) = inlined.get(&key(display.cover.unwrap_or(&idx.cover))) {
                         ret_item.cover = data.clone();
                         ret_item.preview = vec![data.clone()];
                     }
@@ -1792,27 +1849,39 @@ impl CommunityProvider for OfficialV2Provider {
         Ok(categories)
     }
     async fn get_item_manifest(&self, item_id: String) -> anyhow::Result<ManifestV2> {
+        self.get_item_manifest_localized(item_id, None).await
+    }
+
+    async fn get_item_manifest_localized(&self, item_id: String, locale: Option<&str>) -> anyhow::Result<ManifestV2> {
         let index = self.catalog.load().index.clone();
         let target_item = index.iter().find(|item| item.id == item_id);
 
         if let Some(item) = target_item {
-            let mut manifest = self
-                .get_manifest(&item.repo_owner, &item.repo_name, &item.repo_commit_hash)
-                .await?;
+            let locales = locale.map(localization::locale_chain).unwrap_or_default();
+            let (manifest, translations) = futures::join!(
+                self.get_manifest(&item.repo_owner, &item.repo_name, &item.repo_commit_hash),
+                self.localizations(&locales),
+            );
+            let mut manifest = manifest?;
+            let display = translations.as_ref().map(|index| index.display(item, &locales)).unwrap_or_default();
+            if let Some(name) = display.name {
+                manifest.item.name = name.to_owned();
+            }
+            if let Some(description) = display.description {
+                manifest.item.description = description.to_owned();
+            }
 
             for (device_id, download) in manifest.downloads.iter_mut() {
                 download.display_name = self.device_map_id_to_name(device_id);
             }
 
             let base = self.build_repo_asset_url_by_index_item(item);
-            let mut cover = self.resolve_repo_asset_url(&base, &manifest.item.cover);
-            let mut preview = manifest
-                .item
-                .preview
-                .iter()
-                .map(|p| self.resolve_repo_asset_url(&base, p))
-                .collect::<Vec<_>>();
-            let mut icon = self.resolve_repo_asset_url(&base, &item.icon);
+            let cover_path = display.cover.unwrap_or(&manifest.item.cover);
+            let icon_path = display.icon.unwrap_or(&item.icon);
+            let preview_paths = display.preview.unwrap_or(&manifest.item.preview);
+            let mut cover = self.resolve_repo_asset_url(&base, cover_path);
+            let mut preview = preview_paths.iter().map(|p| self.resolve_repo_asset_url(&base, p)).collect::<Vec<_>>();
+            let mut icon = self.resolve_repo_asset_url(&base, icon_path);
 
             // 官方镜像源：详情页图片同样经境内 CDN 内联为 base64
             if self.cdn.load_full().uses_astrobox_source_cdn() {
@@ -1822,9 +1891,7 @@ impl CommunityProvider for OfficialV2Provider {
                     item.repo_commit_hash.clone(),
                 );
                 let mut refs = Vec::new();
-                let rels = std::iter::once(item.icon.as_str())
-                    .chain(std::iter::once(manifest.item.cover.as_str()))
-                    .chain(manifest.item.preview.iter().map(|s| s.as_str()));
+                let rels = [icon_path, cover_path].into_iter().chain(preview_paths.iter().map(String::as_str));
                 for rel in rels {
                     if let Some(rel) = Self::relative_image_path(rel) {
                         refs.push(ImageRef {
@@ -1845,16 +1912,13 @@ impl CommunityProvider for OfficialV2Provider {
                             .get(&Self::image_cos_key(&owner, &repo, &commit, &rel))
                             .cloned()
                     };
-                    if let Some(data) = lookup(&item.icon) {
+                    if let Some(data) = lookup(icon_path) {
                         icon = data;
                     }
-                    if let Some(data) = lookup(&manifest.item.cover) {
+                    if let Some(data) = lookup(cover_path) {
                         cover = data;
                     }
-                    preview = manifest
-                        .item
-                        .preview
-                        .iter()
+                    preview = preview_paths.iter()
                         .zip(preview.into_iter())
                         .map(|(rel, fallback)| lookup(rel).unwrap_or(fallback))
                         .collect();
