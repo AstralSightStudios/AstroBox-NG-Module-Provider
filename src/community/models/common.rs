@@ -20,6 +20,10 @@ pub struct SearchConfig {
     pub filter: Option<String>,
     pub sort: SortRuleV2,
     pub category: Option<Vec<String>>,
+    /// Optional exact tag whitelist (matched case-insensitively against index `tags`,
+    /// ignoring internal system visibility tags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -1682,6 +1682,13 @@ impl CommunityProvider for OfficialV2Provider {
             )
         });
 
+        if let Some(tags) = &search.tags {
+            let requested = normalize_requested_tags(tags);
+            if !requested.is_empty() {
+                filtered_index.retain(|item| matches_any_requested_tag(&item.tags, &requested));
+            }
+        }
+
         if let Some(keyword) = &search.filter {
             if !keyword.is_empty() {
                 let exact_system_tag = is_exact_system_tag_query(keyword);
@@ -2060,6 +2067,25 @@ fn is_exact_system_tag_query(keyword: &str) -> bool {
 
 fn has_index_tag(tags: &[String], target: &str) -> bool {
     tags.iter().any(|t| t.trim().eq_ignore_ascii_case(target))
+}
+
+fn normalize_requested_tags(tags: &[String]) -> Vec<String> {
+    tags.iter()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty() && !is_system_visibility_tag(tag))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn matches_any_requested_tag(item_tags: &[String], requested_lower: &[String]) -> bool {
+    item_tags.iter().any(|tag| {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() || is_system_visibility_tag(trimmed) {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        requested_lower.iter().any(|wanted| wanted == &lower)
+    })
 }
 
 fn should_include_for_unlisted_visibility(tags: &[String], keyword: Option<&str>) -> bool {
@@ -2449,5 +2475,37 @@ mod tests {
         assert!(is_system_visibility_tag(UNLISTED_SEARCHABLE_TAG));
         assert!(is_system_visibility_tag(UNLISTED_HIDDEN_TAG));
         assert!(!is_system_visibility_tag("工具"));
+    }
+
+    #[test]
+    fn exact_tag_filter_matches_public_tags_and_ignores_system_tags() {
+        let requested = normalize_requested_tags(&[
+            " 工具 ".to_string(),
+            "Game".to_string(),
+            UNLISTED_SEARCHABLE_TAG.to_string(),
+            "   ".to_string(),
+        ]);
+        assert_eq!(requested, vec!["工具".to_string(), "game".to_string()]);
+
+        assert!(matches_any_requested_tag(&["工具".to_string()], &requested));
+        assert!(matches_any_requested_tag(&["GAME".to_string()], &requested));
+        assert!(!matches_any_requested_tag(&["效率工具".to_string()], &requested));
+        assert!(!matches_any_requested_tag(
+            &[UNLISTED_SEARCHABLE_TAG.to_string()],
+            &requested
+        ));
+
+        let parsed: SearchConfig = serde_json::from_value(serde_json::json!({
+            "sort": "time",
+            "tags": ["工具"]
+        }))
+        .expect("SearchConfig with tags should deserialize");
+        assert_eq!(parsed.tags, Some(vec!["工具".to_string()]));
+
+        let legacy: SearchConfig = serde_json::from_value(serde_json::json!({
+            "sort": "time"
+        }))
+        .expect("legacy SearchConfig without tags should deserialize");
+        assert_eq!(legacy.tags, None);
     }
 }
