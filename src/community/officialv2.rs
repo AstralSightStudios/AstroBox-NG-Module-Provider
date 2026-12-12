@@ -2051,12 +2051,14 @@ fn strip_zero_width(input: &str) -> String {
 }
 
 const SYSTEM_NSFW_TAG: &str = "<__NSFW__>";
+const SYSTEM_NSFW_NO_BLUR_TAG: &str = "<__NSFW_NO_BLUR__>";
 const UNLISTED_SEARCHABLE_TAG: &str = "<__UNLISTED_SEARCHABLE__>";
 const UNLISTED_HIDDEN_TAG: &str = "<__UNLISTED_HIDDEN__>";
 
 fn is_system_visibility_tag(tag: &str) -> bool {
     let trimmed = tag.trim();
     trimmed.eq_ignore_ascii_case(SYSTEM_NSFW_TAG)
+        || trimmed.eq_ignore_ascii_case(SYSTEM_NSFW_NO_BLUR_TAG)
         || trimmed.eq_ignore_ascii_case(UNLISTED_SEARCHABLE_TAG)
         || trimmed.eq_ignore_ascii_case(UNLISTED_HIDDEN_TAG)
 }
@@ -2472,6 +2474,8 @@ mod tests {
         assert!(should_include_for_unlisted_visibility(&searchable_tags, Some(UNLISTED_SEARCHABLE_TAG)));
         assert!(should_include_for_unlisted_visibility(&hidden_tags, Some(UNLISTED_HIDDEN_TAG)));
         assert!(is_system_visibility_tag(SYSTEM_NSFW_TAG));
+        assert!(is_system_visibility_tag(SYSTEM_NSFW_NO_BLUR_TAG));
+        assert!(should_include_for_unlisted_visibility(&hidden_tags, Some(SYSTEM_NSFW_NO_BLUR_TAG)));
         assert!(is_system_visibility_tag(UNLISTED_SEARCHABLE_TAG));
         assert!(is_system_visibility_tag(UNLISTED_HIDDEN_TAG));
         assert!(!is_system_visibility_tag("工具"));
@@ -2483,6 +2487,7 @@ mod tests {
             " 工具 ".to_string(),
             "Game".to_string(),
             UNLISTED_SEARCHABLE_TAG.to_string(),
+            SYSTEM_NSFW_NO_BLUR_TAG.to_string(),
             "   ".to_string(),
         ]);
         assert_eq!(requested, vec!["工具".to_string(), "game".to_string()]);
