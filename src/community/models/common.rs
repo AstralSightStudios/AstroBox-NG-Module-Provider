@@ -207,6 +207,8 @@ pub enum ResourceTypeV2 {
     Firmware, // 固件
     #[serde(rename = "res_pack")]
     ResPack, // 资源包
+    #[serde(rename = "other")]
+    Other, // 仅由插件安装
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

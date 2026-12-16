@@ -48,6 +48,7 @@ const HIDE_FORCE_PAID: &str = "hide_force_paid"; // 隐藏强制付费
 const QUICK_APP: &str = "quick_app"; // 快应用
 const WATCHFACE: &str = "watchface"; // 表盘
 const CANOPUS: &str = "canopus"; // 模块
+const OTHER: &str = "other";
 const RES_PACK: &str = "res_pack"; // 资源包
 // 展示覆盖层（index_v2_ext.pb）所在的分支和刷新时的预算。
 const LOCALIZATION_REPO_REF: &str = "refs/heads/index-v2-ext";
@@ -1373,6 +1374,10 @@ impl OfficialV2Provider {
             .ok_or_else(|| anyhow!("download_cancelled"))?
             .with_context(|| format!("failed to fetch manifest for {}", item.name))?;
 
+        anyhow::ensure!(
+            item.restype != ResourceTypeV2::Other && manifest.item.restype != ResourceTypeV2::Other,
+            "other resources require a plugin installer"
+        );
         let downloads = &manifest.downloads;
         let (resolved_device, download_entry) = downloads
             .get(&device)
@@ -1641,6 +1646,7 @@ impl CommunityProvider for OfficialV2Provider {
                 (WATCHFACE, ResourceTypeV2::WatchFace),
                 (CANOPUS, ResourceTypeV2::Canopus),
                 (RES_PACK, ResourceTypeV2::ResPack),
+                (OTHER, ResourceTypeV2::Other),
             ]
             .into_iter()
             .filter_map(|(category, resource_type)| {
@@ -1852,6 +1858,7 @@ impl CommunityProvider for OfficialV2Provider {
             WATCHFACE.to_string(),
             CANOPUS.to_string(),
             RES_PACK.to_string(),
+            OTHER.to_string(),
         ];
 
         let device_map = self.catalog.load().device_map.clone();

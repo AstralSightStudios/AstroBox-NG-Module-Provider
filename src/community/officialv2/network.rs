@@ -368,6 +368,9 @@ mod tests {
         assert!(parse_index(b"id,name\na,b").is_err());
         let header = "id,name,restype,repo_owner,repo_name,repo_commit_hash,icon,cover,tags,device_vendors,devices,paid_type\n";
         let good = "a,A,watchface,o,r,abc1234,i.png,c.png,t,xiaomi,xmb10,\n";
+        let other = good.replace("watchface", "other");
+        let parsed = parse_index(format!("{header}{other}").as_bytes()).unwrap();
+        assert_eq!(parsed[0].restype, ResourceTypeV2::Other);
         let bad = "b,B,unknown_type,o,r,abc1234,i.png,c.png,t,xiaomi,xmb10,\n";
         assert_eq!(
             parse_index(format!("{header}{bad}{good}").as_bytes())
