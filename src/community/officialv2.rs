@@ -1918,22 +1918,24 @@ impl CommunityProvider for OfficialV2Provider {
             let mut preview = preview_paths.iter().map(|p| self.resolve_repo_asset_url(&base, p)).collect::<Vec<_>>();
             let mut icon = self.resolve_repo_asset_url(&base, icon_path);
 
-            // 解析 ext.series.items[i].image 的相对路径，并纳入官方源境内 CDN 内联
+            // 仅系列类型（series）解析 ext.series.items[i].image 的相对路径并纳入境内 CDN 内联
             let mut series_image_paths: Vec<(usize, String)> = Vec::new();
-            if let Some(items) = manifest
-                .ext
-                .get_mut("series")
-                .and_then(|s| s.get_mut("items"))
-                .and_then(|v| v.as_array_mut())
-            {
-                for (idx, entry) in items.iter_mut().enumerate() {
-                    if let Some(raw_img) = entry.get("image").and_then(|v| v.as_str()) {
-                        let trimmed = raw_img.trim().to_owned();
-                        if !trimmed.is_empty() {
-                            let resolved = self.resolve_repo_asset_url(&base, &trimmed);
-                            series_image_paths.push((idx, trimmed));
-                            if let Some(obj) = entry.as_object_mut() {
-                                obj.insert("image".to_owned(), serde_json::Value::String(resolved));
+            if item.restype == ResourceTypeV2::Series || manifest.item.restype == ResourceTypeV2::Series {
+                if let Some(items) = manifest
+                    .ext
+                    .get_mut("series")
+                    .and_then(|s| s.get_mut("items"))
+                    .and_then(|v| v.as_array_mut())
+                {
+                    for (idx, entry) in items.iter_mut().enumerate() {
+                        if let Some(raw_img) = entry.get("image").and_then(|v| v.as_str()) {
+                            let trimmed = raw_img.trim().to_owned();
+                            if !trimmed.is_empty() {
+                                let resolved = self.resolve_repo_asset_url(&base, &trimmed);
+                                series_image_paths.push((idx, trimmed));
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert("image".to_owned(), serde_json::Value::String(resolved));
+                                }
                             }
                         }
                     }
