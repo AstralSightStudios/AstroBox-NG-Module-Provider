@@ -50,6 +50,7 @@ const WATCHFACE: &str = "watchface"; // 表盘
 const CANOPUS: &str = "canopus"; // 模块
 const OTHER: &str = "other";
 const RES_PACK: &str = "res_pack"; // 资源包
+const SERIES: &str = "series"; // 作品系列 / 合集
 // 展示覆盖层（index_v2_ext.pb）所在的分支和刷新时的预算。
 const LOCALIZATION_REPO_REF: &str = "refs/heads/index-v2-ext";
 const LOCALIZATION_BUDGET: Duration = Duration::from_secs(10);
@@ -1378,6 +1379,10 @@ impl OfficialV2Provider {
             item.restype != ResourceTypeV2::Other && manifest.item.restype != ResourceTypeV2::Other,
             "other resources require a plugin installer"
         );
+        anyhow::ensure!(
+            item.restype != ResourceTypeV2::Series && manifest.item.restype != ResourceTypeV2::Series,
+            "series resources must be downloaded via their bound model items"
+        );
         let downloads = &manifest.downloads;
         let (resolved_device, download_entry) = downloads
             .get(&device)
@@ -1646,6 +1651,7 @@ impl CommunityProvider for OfficialV2Provider {
                 (WATCHFACE, ResourceTypeV2::WatchFace),
                 (CANOPUS, ResourceTypeV2::Canopus),
                 (RES_PACK, ResourceTypeV2::ResPack),
+                (SERIES, ResourceTypeV2::Series),
                 (OTHER, ResourceTypeV2::Other),
             ]
             .into_iter()
@@ -1858,6 +1864,7 @@ impl CommunityProvider for OfficialV2Provider {
             WATCHFACE.to_string(),
             CANOPUS.to_string(),
             RES_PACK.to_string(),
+            SERIES.to_string(),
             OTHER.to_string(),
         ];
 

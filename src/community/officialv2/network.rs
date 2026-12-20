@@ -371,6 +371,9 @@ mod tests {
         let other = good.replace("watchface", "other");
         let parsed = parse_index(format!("{header}{other}").as_bytes()).unwrap();
         assert_eq!(parsed[0].restype, ResourceTypeV2::Other);
+        let series = good.replace("watchface", "series");
+        let parsed_series = parse_index(format!("{header}{series}").as_bytes()).unwrap();
+        assert_eq!(parsed_series[0].restype, ResourceTypeV2::Series);
         let bad = "b,B,unknown_type,o,r,abc1234,i.png,c.png,t,xiaomi,xmb10,\n";
         assert_eq!(
             parse_index(format!("{header}{bad}{good}").as_bytes())
