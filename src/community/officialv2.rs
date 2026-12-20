@@ -1911,6 +1911,28 @@ impl CommunityProvider for OfficialV2Provider {
             let mut preview = preview_paths.iter().map(|p| self.resolve_repo_asset_url(&base, p)).collect::<Vec<_>>();
             let mut icon = self.resolve_repo_asset_url(&base, icon_path);
 
+            // 解析 ext.series.items[i].image 的相对路径，并纳入官方源境内 CDN 内联
+            let mut series_image_paths: Vec<(usize, String)> = Vec::new();
+            if let Some(items) = manifest
+                .ext
+                .get_mut("series")
+                .and_then(|s| s.get_mut("items"))
+                .and_then(|v| v.as_array_mut())
+            {
+                for (idx, entry) in items.iter_mut().enumerate() {
+                    if let Some(raw_img) = entry.get("image").and_then(|v| v.as_str()) {
+                        let trimmed = raw_img.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            let resolved = self.resolve_repo_asset_url(&base, &trimmed);
+                            series_image_paths.push((idx, trimmed));
+                            if let Some(obj) = entry.as_object_mut() {
+                                obj.insert("image".to_owned(), serde_json::Value::String(resolved));
+                            }
+                        }
+                    }
+                }
+            }
+
             // 官方镜像源：详情页图片同样经境内 CDN 内联为 base64
             if self.cdn.load_full().uses_astrobox_source_cdn() {
                 let (owner, repo, commit) = (
@@ -1919,7 +1941,10 @@ impl CommunityProvider for OfficialV2Provider {
                     item.repo_commit_hash.clone(),
                 );
                 let mut refs = Vec::new();
-                let rels = [icon_path, cover_path].into_iter().chain(preview_paths.iter().map(String::as_str));
+                let rels = [icon_path, cover_path]
+                    .into_iter()
+                    .chain(preview_paths.iter().map(String::as_str))
+                    .chain(series_image_paths.iter().map(|(_, p)| p.as_str()));
                 for rel in rels {
                     if let Some(rel) = Self::relative_image_path(rel) {
                         refs.push(ImageRef {
@@ -1950,6 +1975,22 @@ impl CommunityProvider for OfficialV2Provider {
                         .zip(preview.into_iter())
                         .map(|(rel, fallback)| lookup(rel).unwrap_or(fallback))
                         .collect();
+                    if !series_image_paths.is_empty() {
+                        if let Some(items) = manifest
+                            .ext
+                            .get_mut("series")
+                            .and_then(|s| s.get_mut("items"))
+                            .and_then(|v| v.as_array_mut())
+                        {
+                            for (idx, rel) in &series_image_paths {
+                                if let Some(data) = lookup(rel) {
+                                    if let Some(obj) = items.get_mut(*idx).and_then(|v| v.as_object_mut()) {
+                                        obj.insert("image".to_owned(), serde_json::Value::String(data));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
