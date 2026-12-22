@@ -275,6 +275,14 @@ fn decode_gitcode(bytes: Vec<u8>) -> anyhow::Result<Vec<u8>> {
 }
 
 pub(crate) fn parse_index(bytes: &[u8]) -> anyhow::Result<Vec<IndexV2>> {
+    parse_catalog(bytes, false)
+}
+
+pub(super) fn parse_sandbox_index(bytes: &[u8]) -> anyhow::Result<Vec<IndexV2>> {
+    parse_catalog(bytes, true)
+}
+
+fn parse_catalog(bytes: &[u8], sandbox: bool) -> anyhow::Result<Vec<IndexV2>> {
     let text = strip_zero_width(std::str::from_utf8(bytes)?.trim_start_matches('\u{feff}'));
     let mut reader = csv::ReaderBuilder::new()
         .trim(csv::Trim::All)
@@ -324,7 +332,7 @@ pub(crate) fn parse_index(bytes: &[u8]) -> anyhow::Result<Vec<IndexV2>> {
         }
         list.push(item);
     }
-    if list.is_empty() {
+    if list.is_empty() && !(sandbox && text.lines().count() == 1) {
         anyhow::bail!("index_v2.csv parsed to an empty index");
     }
     Ok(list)
@@ -368,6 +376,9 @@ mod tests {
         assert!(parse_index(b"id,name\na,b").is_err());
         let header = "id,name,restype,repo_owner,repo_name,repo_commit_hash,icon,cover,tags,device_vendors,devices,paid_type\n";
         let good = "a,A,watchface,o,r,abc1234,i.png,c.png,t,xiaomi,xmb10,\n";
+        assert!(parse_index(header.as_bytes()).is_err());
+        assert!(parse_sandbox_index(header.as_bytes()).unwrap().is_empty());
+        assert_eq!(parse_sandbox_index(format!("{header}{good}").as_bytes()).unwrap().len(), 1);
         let other = good.replace("watchface", "other");
         let parsed = parse_index(format!("{header}{other}").as_bytes()).unwrap();
         assert_eq!(parsed[0].restype, ResourceTypeV2::Other);
@@ -382,6 +393,7 @@ mod tests {
             1
         );
         assert!(parse_index(format!("{header}{bad}").as_bytes()).is_err());
+        assert!(parse_sandbox_index(format!("{header}{bad}").as_bytes()).is_err());
         assert!(parse_explore(b"{}").is_err());
         assert!(parse_markdown(b"<!doctype html><html>bad gateway</html>").is_err());
     }

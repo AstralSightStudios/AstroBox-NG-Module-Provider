@@ -452,6 +452,7 @@ pub fn validate_index_bytes(bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 pub struct OfficialV2Provider {
+    sandbox_user: Option<String>,
     cdn: ArcSwap<GitHubCdn>,
     catalog: ArcSwap<Catalog>,
     explore: ArcSwap<ExploreState>,
@@ -475,6 +476,7 @@ pub struct OfficialV2Provider {
 impl OfficialV2Provider {
     pub fn new(cdn: GitHubCdn) -> Self {
         Self {
+            sandbox_user: None,
             cdn: ArcSwap::new(Arc::new(cdn)),
             catalog: ArcSwap::from_pointee(Catalog {
                 index: Arc::new(Vec::new()),
@@ -497,6 +499,36 @@ impl OfficialV2Provider {
         }
     }
 
+    pub fn sandbox(user: String) -> Self {
+        Self { sandbox_user: Some(user), ..Self::new(GitHubCdn::Raw) }
+    }
+
+    async fn refresh_sandbox(&self, user: &str) -> anyhow::Result<()> {
+        #[derive(Deserialize)]
+        struct Snapshot {
+            csv: String,
+            devices: serde_json::Value,
+            explore: serde_json::Value,
+        }
+        let base = self.current_account_source().await.astrobox_api_base_url();
+        let response = hostio::http::Client::builder()
+            .redirect(hostio::http::redirect::Policy::none())
+            .build()?
+            .get(format!("{base}/sandbox/official-v2/catalog"))
+            .header("X-ASTROBOX-TOKEN", self.current_astrobox_token().await?)
+            .header("X-ASTROBOX-SANDBOX-USER", urlencoding::encode(user).as_ref())
+            .timeout(Duration::from_secs(15))
+            .send().await?;
+        if !response.status().is_success() {
+            anyhow::bail!("OfficialV2 sandbox unavailable: {}", response.status());
+        }
+        let data: Snapshot = response.json().await?;
+        let index = network::parse_sandbox_index(data.csv.as_bytes())?;
+        let devices = network::parse_devices(&serde_json::to_vec(&data.devices)?)?;
+        let explore = network::parse_explore(&serde_json::to_vec(&data.explore)?)?;
+        publish_refresh(&self.catalog, &self.explore, Ok(index), Ok(devices), Ok(explore), None)
+    }
+
     pub fn set_cdn(&self, cdn: GitHubCdn) {
         self.cdn.store(Arc::new(cdn));
     }
@@ -505,7 +537,7 @@ impl OfficialV2Provider {
         let base = hostio::path::app_cache_dir()
             .await
             .map_err(|err| anyhow!("app cache directory unavailable: {err}"))?;
-        Ok(PathBuf::from(base).join("community").join("official_v2"))
+        Ok(PathBuf::from(base).join("community").join(if self.sandbox_user.is_some() { "sandbox_v2" } else { "official_v2" }))
     }
 
     pub fn device_map(&self) -> Arc<DeviceMapV2> {
@@ -1149,6 +1181,7 @@ impl OfficialV2Provider {
     }
 
     pub async fn get_blog_markdown(&self, path: &str) -> anyhow::Result<String> {
+        if self.sandbox_user.is_some() { anyhow::bail!("sandbox blog not found"); }
         let cdn = *self.cdn.load_full();
         let raw_url = format!(
             "https://raw.githubusercontent.com/AstralSightStudios/AstroBox-Repo/refs/heads/main/blogs/{}",
@@ -1546,6 +1579,9 @@ impl OfficialV2Provider {
             cdn = GitHubCdn::Raw;
         }
         self.cdn.store(Arc::new(cdn));
+        if let Some(user) = &self.sandbox_user {
+            return self.refresh_sandbox(user).await;
+        }
         let base = self.build_repo_raw_url(
             COMMUNITY_REPO_OWNER,
             COMMUNITY_REPO_NAME,
