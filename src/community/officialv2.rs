@@ -466,6 +466,8 @@ pub struct OfficialV2Provider {
     state: ArcSwap<ProviderState>,
     // 图片 base64 内联缓存：cosKey -> data URI（commit 寻址、不可变）
     image_b64_cache: Mutex<HashMap<String, Arc<str>>>,
+    // manifest_v2.json 内存缓存：owner/name@commit -> ManifestV2（commit 寻址、不可变）
+    manifest_cache: Mutex<HashMap<String, ManifestV2>>,
     // Raw CDN 在本次生命周期内是否撞过 GitHub 限流；撞过之后有 token 就直接走 API
     raw_rate_limited: AtomicBool,
     // (AstroBox token, GitHub token 状态)。用 AstroBox token 作键，切换账号后重新判断；
@@ -494,6 +496,7 @@ impl OfficialV2Provider {
             localization_network: network::Network::default(),
             state: ArcSwap::new(Arc::new(ProviderState::Updating)),
             image_b64_cache: Mutex::new(HashMap::new()),
+            manifest_cache: Mutex::new(HashMap::new()),
             raw_rate_limited: AtomicBool::new(false),
             github_token_state: AsyncMutex::new(None),
         }
@@ -1241,9 +1244,16 @@ impl OfficialV2Provider {
         name: &str,
         commit_hash: &str,
     ) -> anyhow::Result<ManifestV2> {
+        let cache_key = format!("{owner}/{name}@{commit_hash}");
+        if let Ok(guard) = self.manifest_cache.lock() {
+            if let Some(cached) = guard.get(&cache_key) {
+                return Ok(cached.clone());
+            }
+        }
         let cdn = *self.cdn.load_full();
         let base = self.build_repo_raw_url(owner, name, commit_hash);
-        self.manifest_flights
+        let manifest = self
+            .manifest_flights
             .run(format!("{}:{base}", cdn.id()), async {
                 let url_v2 = format!("{base}/manifest_v2.json");
                 let manifest = match self
@@ -1262,7 +1272,14 @@ impl OfficialV2Provider {
                 }?;
                 Ok(manifest)
             })
-            .await
+            .await?;
+        if let Ok(mut guard) = self.manifest_cache.lock() {
+            if guard.len() >= 512 {
+                guard.clear();
+            }
+            guard.insert(cache_key, manifest.clone());
+        }
+        Ok(manifest)
     }
 
     pub async fn resolve_download_entry(
